@@ -1,0 +1,5 @@
+node_modules/
+.env
+*.sql
+uploads/daun_padi/*
+!uploads/daun_padi/.gitkeep
