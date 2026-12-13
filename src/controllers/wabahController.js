@@ -66,3 +66,25 @@ exports.deleteWabah = async (req, res) => {
     res.status(500).json({ status: 'ERROR', message: error.message });
   }
 };
+exports.updateWabah = async (req, res) => {
+  try {
+    const { id_peringatan } = req.params;
+    const { id_penyakit, kecamatan, tingkat_bahaya, deskripsi } = req.body;
+    if (!id_penyakit || !kecamatan || !deskripsi) {
+      return res.status(400).json({
+        status: 'ERROR',
+        message: 'Penyakit, kecamatan, dan deskripsi peringatan wajib diisi.',
+      });
+    }
+    const level = ['waspada', 'siaga', 'darurat'].includes(tingkat_bahaya) ? tingkat_bahaya : 'waspada';
+    await db.query(
+      `UPDATE peringatan_wabah
+       SET id_penyakit = ?, kecamatan = ?, tingkat_bahaya = ?, deskripsi = ?
+       WHERE id_peringatan = ?`,
+      [id_penyakit, kecamatan, level, deskripsi, id_peringatan]
+    );
+    res.json({ status: 'OK', message: 'Peringatan wabah berhasil diperbarui.' });
+  } catch (error) {
+    res.status(500).json({ status: 'ERROR', message: error.message });
+  }
+};
