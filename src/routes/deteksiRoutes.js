@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const router = express.Router();
@@ -36,5 +36,7 @@ function handleImageInput(req, res, next) {
 
 router.post('/scan', verifyToken, handleImageInput, deteksiController.scanDaunPadi);
 router.get('/riwayat', verifyToken, deteksiController.getRiwayatSaya);
+router.delete('/riwayat', verifyToken, deteksiController.bersihkanRiwayat);
+router.delete('/riwayat/:id_deteksi', verifyToken, deteksiController.hapusSatuRiwayat);
 
 module.exports = router;
