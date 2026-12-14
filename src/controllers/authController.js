@@ -129,3 +129,51 @@ exports.getMe = async (req, res) => {
     res.status(500).json({ status: 'ERROR', message: error.message });
   }
 };
+exports.updateProfile = async (req, res) => {
+  try {
+    const targetUserId =
+      req.user.role === 'admin' && req.body.id_user ? req.body.id_user : req.user.id_user;
+    const { nama_lengkap, kecamatan, desa, no_hp, password_baru } = req.body;
+
+    if (!nama_lengkap || !nama_lengkap.trim()) {
+      return res.status(400).json({ status: 'ERROR', message: 'Nama lengkap wajib diisi.' });
+    }
+    if (!kecamatan || !kecamatan.trim()) {
+      return res.status(400).json({ status: 'ERROR', message: 'Kecamatan wajib diisi.' });
+    }
+
+    if (password_baru && password_baru.trim().length > 0) {
+      if (password_baru.trim().length < 6) {
+        return res.status(400).json({ status: 'ERROR', message: 'Password baru minimal 6 karakter.' });
+      }
+      const salt = await bcrypt.genSalt(10);
+      const passwordHash = await bcrypt.hash(password_baru.trim(), salt);
+      await db.query(
+        'UPDATE users SET nama_lengkap = ?, kecamatan = ?, desa = ?, no_hp = ?, password_hash = ? WHERE id_user = ?',
+        [nama_lengkap.trim(), kecamatan.trim(), desa ? desa.trim() : null, no_hp ? no_hp.trim() : null, passwordHash, targetUserId]
+      );
+    } else {
+      await db.query(
+        'UPDATE users SET nama_lengkap = ?, kecamatan = ?, desa = ?, no_hp = ? WHERE id_user = ?',
+        [nama_lengkap.trim(), kecamatan.trim(), desa ? desa.trim() : null, no_hp ? no_hp.trim() : null, targetUserId]
+      );
+    }
+
+    const [rows] = await db.query(
+      'SELECT id_user, nama_lengkap, username, no_hp, role, kecamatan, desa FROM users WHERE id_user = ?',
+      [targetUserId]
+    );
+
+    return res.json({
+      status: 'OK',
+      message: 'Profil berhasil diperbarui.',
+      user: rows[0],
+    });
+  } catch (error) {
+    return res.status(500).json({
+      status: 'ERROR',
+      message: 'Gagal memperbarui profil.',
+      error: error.message,
+    });
+  }
+};
