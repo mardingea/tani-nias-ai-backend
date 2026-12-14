@@ -132,50 +132,16 @@ app.use('/api/wabah', wabahRoutes);
 
 
 // ==========================================
-// ENDPOINT KHUSUS ADMIN & EDIT PROFIL
+// ENDPOINT KHUSUS ADMIN (TERPROTEKSI JWT)
 // ==========================================
+const { verifyToken, authorizeRoles } = require('./src/middlewares/authMiddleware');
+
 async function runQuery(sql, params = []) {
-  if (typeof db !== 'undefined' && db.query) {
-    const [rows] = await db.query(sql, params);
-    return rows;
-  }
-  if (typeof pool !== 'undefined' && pool.query) {
-    const [rows] = await pool.query(sql, params);
-    return rows;
-  }
-  const dbMod = require('./config/db');
-  const conn = dbMod.promise ? dbMod.promise() : dbMod;
-  const [rows] = await conn.query(sql, params);
+  const [rows] = await db.query(sql, params);
   return rows;
 }
 
-app.put('/api/auth/update-profile', async (req, res) => {
-  try {
-    const { id_user, nama_lengkap, kecamatan, desa, no_hp, password_baru } = req.body;
-    if (!id_user || !nama_lengkap) {
-      return res.status(400).json({ message: 'Data profil tidak lengkap.' });
-    }
-    await runQuery(
-      'UPDATE users SET nama_lengkap = ?, kecamatan = ?, desa = ?, no_hp = ? WHERE id_user = ?',
-      [nama_lengkap.trim(), (kecamatan || '').trim(), (desa || '').trim(), (no_hp || '').trim(), id_user]
-    );
-    if (password_baru && password_baru.trim().length >= 6) {
-      const bcrypt = require('bcryptjs');
-      const hash = await bcrypt.hash(password_baru.trim(), 10);
-      await runQuery('UPDATE users SET password_hash = ? WHERE id_user = ?', [hash, id_user]);
-    }
-    const updated = await runQuery(
-      'SELECT id_user, nama_lengkap, username, role, kecamatan, desa, no_hp FROM users WHERE id_user = ?',
-      [id_user]
-    );
-    return res.json({ message: 'Profil berhasil diperbarui.', user: updated[0] });
-  } catch (err) {
-    console.error('Update profile error:', err);
-    return res.status(500).json({ message: 'Gagal memperbarui profil.' });
-  }
-});
-
-app.get('/api/admin/dashboard', async (req, res) => {
+app.get('/api/admin/dashboard', verifyToken, authorizeRoles('admin'), async (req, res) => {
   try {
     const users = await runQuery(
       'SELECT id_user, nama_lengkap, username, role, kecamatan, desa, no_hp FROM users ORDER BY id_user DESC'
@@ -188,12 +154,13 @@ app.get('/api/admin/dashboard', async (req, res) => {
 
     let alerts = [];
     try {
-      alerts = await runQuery('SELECT * FROM peringatan_wabah ORDER BY id_alert DESC');
-    } catch (e) {
-      try {
-        alerts = await runQuery('SELECT * FROM alerts ORDER BY id DESC');
-      } catch (e2) {}
-    }
+      alerts = await runQuery(
+        `SELECT pw.*, pw.id_peringatan AS id_alert, pp.nama_penyakit 
+         FROM peringatan_wabah pw 
+         LEFT JOIN penyakit_padi pp ON pw.id_penyakit = pp.id_penyakit 
+         ORDER BY pw.id_peringatan DESC`
+      );
+    } catch (e) {}
 
     const stats = {
       total_user: users.length,
@@ -209,41 +176,41 @@ app.get('/api/admin/dashboard', async (req, res) => {
   }
 });
 
-app.put('/api/admin/users/:id/role', async (req, res) => {
+app.put('/api/admin/users/:id/role', verifyToken, authorizeRoles('admin'), async (req, res) => {
   try {
     const { role } = req.body;
     if (!['petani', 'penyuluh', 'admin'].includes(role)) {
       return res.status(400).json({ message: 'Role tidak valid.' });
     }
     await runQuery('UPDATE users SET role = ? WHERE id_user = ?', [role, req.params.id]);
-    return res.json({ message: `Role pengguna berhasil diubah menjadi ${role.toUpperCase()}.` });
+    return res.json({ message: `Role pengguna berhasil diubah menjadi .` });
   } catch (err) {
     return res.status(500).json({ message: 'Gagal mengubah role pengguna.' });
   }
 });
 
-app.delete('/api/admin/users/:id', async (req, res) => {
+app.delete('/api/admin/users/:id', verifyToken, authorizeRoles('admin'), async (req, res) => {
   try {
-    await runQuery('DELETE FROM users WHERE id_user = ?', [req.params.id]);
+    const targetId = req.params.id;
+    await runQuery('DELETE FROM riwayat_chat WHERE id_user = ?', [targetId]);
+    await runQuery('UPDATE riwayat_deteksi SET id_penyuluh_validator = NULL WHERE id_penyuluh_validator = ?', [targetId]);
+    await runQuery('DELETE FROM riwayat_deteksi WHERE id_user = ?', [targetId]);
+    await runQuery('DELETE FROM peringatan_wabah WHERE dibuat_oleh = ?', [targetId]);
+    await runQuery('DELETE FROM users WHERE id_user = ?', [targetId]);
     return res.json({ message: 'Akun pengguna berhasil dihapus.' });
   } catch (err) {
-    return res.status(500).json({ message: 'Gagal menghapus pengguna (akun memiliki data terkait).' });
+    return res.status(500).json({ message: 'Gagal menghapus pengguna: ' + err.message });
   }
 });
 
-app.delete('/api/admin/alerts/:id', async (req, res) => {
+app.delete('/api/admin/alerts/:id', verifyToken, authorizeRoles('admin'), async (req, res) => {
   try {
-    try {
-      await runQuery('DELETE FROM peringatan_wabah WHERE id_alert = ?', [req.params.id]);
-    } catch (e) {
-      await runQuery('DELETE FROM alerts WHERE id = ?', [req.params.id]);
-    }
+    await runQuery('DELETE FROM peringatan_wabah WHERE id_peringatan = ?', [req.params.id]);
     return res.json({ message: 'Peringatan wabah berhasil dihapus.' });
   } catch (err) {
     return res.status(500).json({ message: 'Gagal menghapus peringatan wabah.' });
   }
 });
-
 if (!process.env.VERCEL) {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server TANI NIAS AI berjalan di http://0.0.0.0:${PORT}`);
