@@ -10,6 +10,8 @@ const deteksiRoutes = require('./src/routes/deteksiRoutes');
 const chatRoutes = require('./src/routes/chatRoutes');
 const validasiRoutes = require('./src/routes/validasiRoutes');
 const wabahRoutes = require('./src/routes/wabahRoutes');
+const notifikasiRoutes = require('./src/routes/notifikasiRoutes');
+const { createNotification, notifyAllUsers } = require('./src/utils/notifHelper');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -129,6 +131,89 @@ app.use('/api/deteksi', deteksiRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/validasi', validasiRoutes);
 app.use('/api/wabah', wabahRoutes);
+
+// Pemicu Notifikasi Otomatis (Login, Keamanan Akun, Bahaya Wabah, Validasi)
+app.use((req, res, next) => {
+  res.on('finish', async () => {
+    if (res.statusCode < 200 || res.statusCode >= 300) return;
+    try {
+      const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
+      const waktuWib = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
+
+      if (req.method === 'POST' && fullPath === '/api/auth/login' && req.body?.username) {
+        const [uRows] = await db.query('SELECT id_user, nama_lengkap FROM users WHERE username = ?', [
+          req.body.username.trim(),
+        ]);
+        if (uRows.length > 0) {
+          await createNotification(
+            uRows[0].id_user,
+            'login',
+            'Login Akun Berhasil',
+            `Halo ${uRows[0].nama_lengkap}, akun Anda masuk ke TANI NIAS AI pada ${waktuWib} WIB. Jika bukan Anda, segera ganti kata sandi di menu Profil.`
+          );
+        }
+      }
+
+      if (req.method === 'PUT' && fullPath === '/api/auth/update-profile' && req.body?.id_user) {
+        await createNotification(
+          req.body.id_user,
+          'login',
+          'Profil & Keamanan Akun Diperbarui',
+          `Data profil atau kata sandi akun Anda berhasil diperbarui pada ${waktuWib} WIB.`
+        );
+      }
+
+      if (req.method === 'POST' && fullPath === '/api/auth/reset-password' && req.body?.username) {
+        const [uRows] = await db.query('SELECT id_user FROM users WHERE LOWER(username) = ?', [
+          req.body.username.trim().toLowerCase(),
+        ]);
+        if (uRows.length > 0) {
+          await createNotification(
+            uRows[0].id_user,
+            'login',
+            'Kata Sandi Direset',
+            `Kata sandi akun Anda baru saja diatur ulang pada ${waktuWib} WIB.`
+          );
+        }
+      }
+
+      if (req.method === 'POST' && fullPath === '/api/wabah' && req.body?.deskripsi) {
+        const [pRows] = await db.query('SELECT nama_penyakit FROM penyakit_padi WHERE id_penyakit = ?', [
+          req.body.id_penyakit,
+        ]);
+        const namaPenyakit = pRows[0]?.nama_penyakit || 'Serangan OPT Padi';
+        const level = (req.body.tingkat_bahaya || 'waspada').toUpperCase();
+        const kec = req.body.kecamatan || 'Nias';
+        await notifyAllUsers(
+          'bahaya',
+          `BAHAYA WABAH (${level}) - Kec. ${kec}`,
+          `${namaPenyakit}: ${req.body.deskripsi}`,
+          kec
+        );
+      }
+
+      if (req.method === 'PUT' && fullPath.startsWith('/api/validasi/')) {
+        const idDeteksi = fullPath.split('/').pop();
+        const [dRows] = await db.query('SELECT id_user FROM riwayat_deteksi WHERE id_deteksi = ?', [idDeteksi]);
+        if (dRows.length > 0) {
+          const st = (req.body?.status_validasi || 'tervalidasi').toUpperCase();
+          const cat = req.body?.catatan_penyuluh ? ` Catatan: ${req.body.catatan_penyuluh}` : '';
+          await createNotification(
+            dRows[0].id_user,
+            'validasi',
+            `Hasil Scan Padi ${st}`,
+            `Laporan pemindaian daun padi Anda telah diperiksa Penyuluh dengan status ${st}.${cat}`
+          );
+        }
+      }
+    } catch (e) {
+      console.error('Notif hook error:', e.message);
+    }
+  });
+  next();
+});
+
+app.use('/api/notifikasi', notifikasiRoutes);
 
 
 // ==========================================
