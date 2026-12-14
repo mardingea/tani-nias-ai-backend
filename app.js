@@ -127,114 +127,238 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
 });
 app.use('/api/penyakit', penyakitRoutes);
-app.use('/api/deteksi', deteksiRoutes);
-app.use('/api/chat', chatRoutes);
-app.use('/api/validasi', validasiRoutes);
-app.use('/api/wabah', wabahRoutes);
+apconst otpRequestMap = new Map();
 
-// Pemicu Notifikasi Otomatis (Login, Keamanan Akun, Bahaya Wabah, Validasi)
-app.use((req, res, next) => {
-  res.on('finish', async () => {
-    if (res.statusCode < 200 || res.statusCode >= 300) return;
-    try {
-      const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
-      const waktuWib = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
-
-      if (req.method === 'POST' && fullPath === '/api/auth/login' && req.body?.username) {
-        const [uRows] = await db.query('SELECT id_user, nama_lengkap FROM users WHERE username = ?', [
-          req.body.username.trim(),
-        ]);
-        if (uRows.length > 0) {
-          await createNotification(
-            uRows[0].id_user,
-            'login',
-            'Login Akun Berhasil',
-            `Halo ${uRows[0].nama_lengkap}, akun Anda masuk ke TANI NIAS AI pada ${waktuWib} WIB. Jika bukan Anda, segera ganti kata sandi di menu Profil.`
-          );
-        }
-      }
-
-      if (req.method === 'PUT' && fullPath === '/api/auth/update-profile' && req.body?.id_user) {
-        await createNotification(
-          req.body.id_user,
-          'login',
-          'Profil & Keamanan Akun Diperbarui',
-          `Data profil atau kata sandi akun Anda berhasil diperbarui pada ${waktuWib} WIB.`
-        );
-      }
-
-      if (req.method === 'POST' && fullPath === '/api/auth/reset-password' && req.body?.username) {
-        const [uRows] = await db.query('SELECT id_user FROM users WHERE LOWER(username) = ?', [
-          req.body.username.trim().toLowerCase(),
-        ]);
-        if (uRows.length > 0) {
-          await createNotification(
-            uRows[0].id_user,
-            'login',
-            'Kata Sandi Direset',
-            `Kata sandi akun Anda baru saja diatur ulang pada ${waktuWib} WIB.`
-          );
-        }
-      }
-
-      if (req.method === 'POST' && fullPath === '/api/wabah' && req.body?.deskripsi) {
-        const [pRows] = await db.query('SELECT nama_penyakit FROM penyakit_padi WHERE id_penyakit = ?', [
-          req.body.id_penyakit,
-        ]);
-        const namaPenyakit = pRows[0]?.nama_penyakit || 'Serangan OPT Padi';
-        const level = (req.body.tingkat_bahaya || 'waspada').toUpperCase();
-        const kec = req.body.kecamatan || 'Nias';
-        await notifyAllUsers(
-          'bahaya',
-          `BAHAYA WABAH (${level}) - Kec. ${kec}`,
-          `${namaPenyakit}: ${req.body.deskripsi}`,
-          kec
-        );
-      }
-
-      if (req.method === 'PUT' && fullPath.startsWith('/api/validasi/')) {
-        const idDeteksi = fullPath.split('/').pop();
-        const [dRows] = await db.query('SELECT id_user FROM riwayat_deteksi WHERE id_deteksi = ?', [idDeteksi]);
-        if (dRows.length > 0) {
-          const st = (req.body?.status_validasi || 'tervalidasi').toUpperCase();
-          const cat = req.body?.catatan_penyuluh ? ` Catatan: ${req.body.catatan_penyuluh}` : '';
-          await createNotification(
-            dRows[0].id_user,
-            'validasi',
-            `Hasil Scan Padi ${st}`,
-            `Laporan pemindaian daun padi Anda telah diperiksa Penyuluh dengan status ${st}.${cat}`
-          );
-        }
-      }
-    } catch (e) {
-      console.error('Notif hook error:', e.message);
-    }
-  });
-  next();
-});
-
-app.use('/api/notifikasi', notifikasiRoutes);
-
-
-// ==========================================
-// ENDPOINT KHUSUS ADMIN (TERPROTEKSI JWT)
-// ==========================================
-const { verifyToken, authorizeRoles } = require('./src/middlewares/authMiddleware');
-
-async function runQuery(sql, params = []) {
-  const [rows] = await db.query(sql, params);
-  return rows;
+function normalizePhoneId(phone) {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (digits.startsWith('62')) digits = '0' + digits.slice(2);
+  return digits;
 }
 
-app.get('/api/admin/dashboard', verifyToken, authorizeRoles('admin'), async (req, res) => {
+async function ensureOtpTable() {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS otp_reset (
+      id_otp INT AUTO_INCREMENT PRIMARY KEY,
+      id_user INT NOT NULL,
+      username VARCHAR(100) NOT NULL,
+      no_hp VARCHAR(30) NOT NULL,
+      kode_otp VARCHAR(6) NOT NULL,
+      expires_at DATETIME NOT NULL,
+      attempts INT NOT NULL DEFAULT 0,
+      is_used TINYINT(1) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_otp_user (id_user)
+    )
+  `);
+}
+
+// Tahap 1: Minta Kode OTP 6 Digit (Berlaku 10 Menit)
+app.post('/api/auth/request-otp', async (req, res) => {
   try {
-    const users = await runQuery(
-      'SELECT id_user, nama_lengkap, username, role, kecamatan, desa, no_hp FROM users ORDER BY id_user DESC'
+    await ensureOtpTable();
+    const cleanUser = String(req.body?.username || '').trim().toLowerCase();
+    const cleanPhone = normalizePhoneId(req.body?.no_hp);
+
+    if (!cleanUser || !cleanPhone) {
+      return res.status(400).json({
+        message: 'Username dan nomor HP/WhatsApp terdaftar wajib diisi.',
+      });
+    }
+
+    // Batas maksimal 3x permintaan OTP per 15 menit
+    const now = Date.now();
+    const rate = otpRequestMap.get(cleanUser) || { count: 0, resetAt: now + 15 * 60 * 1000 };
+    if (now > rate.resetAt) {
+      rate.count = 0;
+      rate.resetAt = now + 15 * 60 * 1000;
+    }
+    if (rate.count >= 3) {
+      return res.status(429).json({
+        message: 'Terlalu banyak permintaan OTP. Tunggu 15 menit atau hubungi Penyuluh.',
+      });
+    }
+
+    const [users] = await db.query(
+      'SELECT id_user, nama_lengkap, username, no_hp, kecamatan FROM users WHERE LOWER(username) = ?',
+      [cleanUser]
     );
-    let totalScan = 0;
-    try {
-      const scans = await runQuery('SELECT COUNT(*) AS cnt FROM riwayat_deteksi');
-      totalScan = scans[0]?.cnt || 0;
+    if (!users || users.length === 0) {
+      return res.status(404).json({ message: 'Username tidak ditemukan.' });
+    }
+
+    const userRow = users[0];
+    const savedPhone = normalizePhoneId(userRow.no_hp);
+    if (!savedPhone) {
+      return res.status(400).json({
+        message: 'Akun ini belum memiliki nomor HP terdaftar. Hubungi Penyuluh atau Admin.',
+      });
+    }
+    if (savedPhone !== cleanPhone) {
+      return res.status(400).json({
+        message: 'Nomor HP tidak cocok dengan data yang terdaftar pada akun ini.',
+      });
+    }
+
+    rate.count += 1;
+    otpRequestMap.set(cleanUser, rate);
+
+    const otpCode = String(Math.floor(100000 + Math.random() * 900000));
+    await db.query('UPDATE otp_reset SET is_used = 1 WHERE id_user = ? AND is_used = 0', [
+      userRow.id_user,
+    ]);
+    await db.query(
+      'INSERT INTO otp_reset (id_user, username, no_hp, kode_otp, expires_at) VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 10 MINUTE))',
+      [userRow.id_user, userRow.username, savedPhone, otpCode]
+    );
+
+    // Kirim notifikasi OTP ke Penyuluh kecamatan terkait & semua Admin
+    const { ensureNotifSetup, createNotification } = require('./src/utils/notifHelper');
+    await ensureNotifSetup();
+    const [handlers] = await db.query(
+      `SELECT id_user FROM users 
+       WHERE role = 'admin' OR (role = 'penyuluh' AND LOWER(TRIM(kecamatan)) = ?)`,
+      [String(userRow.kecamatan || '').trim().toLowerCase()]
+    );
+    for (const h of handlers) {
+      await createNotification(
+        h.id_user,
+        'login',
+        `Permintaan OTP Lupa Sandi - ${userRow.nama_lengkap}`,
+        `Pengguna @${userRow.username} (Kec. ${userRow.kecamatan || '-'}, WA: ${savedPhone}) meminta reset kata sandi. Kode OTP (berlaku 10 menit): ${otpCode}`
+      );
+    }
+
+    // Opsional: Kirim otomatis via WhatsApp Gateway jika FONNTE_TOKEN dikonfigurasi di Vercel
+    if (process.env.FONNTE_TOKEN) {
+      try {
+        const waTarget = savedPhone.startsWith('0') ? '62' + savedPhone.slice(1) : savedPhone;
+        await fetch('https://api.fonnte.com/send', {
+          method: 'POST',
+          headers: {
+            Authorization: process.env.FONNTE_TOKEN,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            target: waTarget,
+            message: `Ya'ahowu ${userRow.nama_lengkap}, kode OTP atur ulang kata sandi TANI NIAS AI Anda adalah: *${otpCode}* (berlaku 10 menit). Jangan berikan kode ini kepada siapa pun.`,
+          }),
+        });
+      } catch (waErr) {
+        console.error('WA gateway optional error:', waErr.message);
+      }
+    }
+
+    const maskedPhone =
+      savedPhone.length >= 7
+        ? `${savedPhone.slice(0, 4)}****${savedPhone.slice(-3)}`
+        : savedPhone;
+
+    return res.json({
+      status: 'OK',
+      message: `Kode OTP 6 digit telah diterbitkan untuk nomor ${maskedPhone} (berlaku 10 menit). Silakan cek WhatsApp atau hubungi Penyuluh Kecamatan/Admin untuk menerima kode OTP Anda.`,
+      masked_phone: maskedPhone,
+    });
+  } catch (err) {
+    console.error('Request OTP error:', err);
+    return res.status(500).json({ message: 'Gagal membuat kode OTP.' });
+  }
+});
+
+// Tahap 2: Verifikasi OTP 6 Digit & Simpan Kata Sandi Baru
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    await ensureOtpTable();
+    const cleanUser = String(req.body?.username || '').trim().toLowerCase();
+    const cleanPhone = normalizePhoneId(req.body?.no_hp);
+    const cleanOtp = String(req.body?.otp_code || '').trim();
+    const newPass = String(req.body?.password_baru || '').trim();
+
+    if (!cleanUser || !cleanPhone || !cleanOtp || !newPass) {
+      return res.status(400).json({
+        message: 'Username, nomor HP, kode OTP 6 digit, dan kata sandi baru wajib diisi.',
+      });
+    }
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      return res.status(400).json({ message: 'Kode OTP harus berupa 6 digit angka.' });
+    }
+    if (newPass.length < 6) {
+      return res.status(400).json({ message: 'Kata sandi baru minimal 6 karakter.' });
+    }
+
+    const [users] = await db.query(
+      'SELECT id_user, nama_lengkap, no_hp FROM users WHERE LOWER(username) = ?',
+      [cleanUser]
+    );
+    if (!users || users.length === 0) {
+      return res.status(404).json({ message: 'Username tidak ditemukan.' });
+    }
+
+    const userRow = users[0];
+    if (normalizePhoneId(userRow.no_hp) !== cleanPhone) {
+      return res.status(400).json({ message: 'Nomor HP tidak cocok dengan akun.' });
+    }
+
+    const [otpRows] = await db.query(
+      'SELECT * FROM otp_reset WHERE id_user = ? AND is_used = 0 ORDER BY id_otp DESC LIMIT 1',
+      [userRow.id_user]
+    );
+    if (!otpRows || otpRows.length === 0) {
+      return res.status(400).json({
+        message: 'Belum ada kode OTP aktif. Silakan tekan Kirim Kode OTP terlebih dahulu.',
+      });
+    }
+
+    const otpRecord = otpRows[0];
+    if (new Date(otpRecord.expires_at).getTime() < Date.now()) {
+      await db.query('UPDATE otp_reset SET is_used = 1 WHERE id_otp = ?', [otpRecord.id_otp]);
+      return res.status(400).json({
+        message: 'Kode OTP sudah kedaluwarsa (lebih dari 10 menit). Silakan minta kode baru.',
+      });
+    }
+    if (Number(otpRecord.attempts) >= 5) {
+      await db.query('UPDATE otp_reset SET is_used = 1 WHERE id_otp = ?', [otpRecord.id_otp]);
+      return res.status(429).json({
+        message: 'Batas salah input OTP terlampaui (5x). Silakan minta kode OTP baru.',
+      });
+    }
+    if (otpRecord.kode_otp !== cleanOtp) {
+      const nextAttempts = Number(otpRecord.attempts) + 1;
+      await db.query('UPDATE otp_reset SET attempts = ? WHERE id_otp = ?', [
+        nextAttempts,
+        otpRecord.id_otp,
+      ]);
+      return res.status(400).json({
+        message: `Kode OTP tidak sesuai. Sisa percobaan: ${5 - nextAttempts} kali.`,
+      });
+    }
+
+    await db.query('UPDATE otp_reset SET is_used = 1 WHERE id_otp = ?', [otpRecord.id_otp]);
+
+    const bcrypt = require('bcryptjs');
+    const hash = await bcrypt.hash(newPass, 10);
+    await db.query('UPDATE users SET password_hash = ? WHERE id_user = ?', [hash, userRow.id_user]);
+
+    const { createNotification } = require('./src/utils/notifHelper');
+    const waktuWib = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
+    await createNotification(
+      userRow.id_user,
+      'login',
+      'Kata Sandi Direset via OTP',
+      `Kata sandi akun Anda berhasil diatur ulang menggunakan verifikasi OTP pada ${waktuWib} WIB.`
+    );
+
+    return res.json({
+      status: 'OK',
+      message: 'Kata sandi berhasil diperbarui. Silakan masuk dengan kata sandi baru Anda.',
+    });
+  } catch (err) {
+    console.error('Reset password OTP error:', err);
+    return res.status(500).json({ message: 'Gagal memperbarui kata sandi.' });
+  }
+});
+
+app.use('/api/auth', authRoutes);
+nt || 0;
     } catch (e) {}
 
     let alerts = [];
